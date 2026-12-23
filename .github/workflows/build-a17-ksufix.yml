@@ -22,20 +22,20 @@ jobs:
             libssl-dev lz4 lzop python3 rsync xz-utils zip unzip zstd \
             device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Restore AOSP clang-r530567 cache
+      - name: Restore AOSP clang-r596125 cache
         uses: actions/cache@v4
         with:
           path: ~/toolchains/aosp
-          key: cepheus-a17-clang-r530567-v1
+          key: cepheus-a17-clang-r596125-v1
 
-      - name: Prepare clang-r530567 toolchain
+      - name: Prepare clang-r596125 toolchain
         run: |
           set -euo pipefail
           TC="$HOME/toolchains/aosp"
           if [ ! -x "$TC/bin/clang" ]; then
             mkdir -p "$TC"
             curl -fL --retry 5 --retry-all-errors \
-              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r530567.tar.gz" \
+              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz" \
               -o "$RUNNER_TEMP/clang.tar.gz"
             tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$TC"
             rm -f "$RUNNER_TEMP/clang.tar.gz"
@@ -44,8 +44,11 @@ jobs:
 
       - name: Checkout OxygenNG Android 17 kernel (uwu-a17)
         run: |
-          git clone --depth=1 --branch oxygenng/uwu-a17 \
-            https://github.com/OxygenNG/android_kernel_xiaomi_sm8150.git kernel
+          git init -q kernel
+          git -C kernel remote add origin https://github.com/OxygenNG/android_kernel_xiaomi_sm8150.git
+          git -C kernel fetch -q --depth=1 origin 36f369fdb77319a2984a48b89f025ac3e5f97386
+          git -C kernel checkout -q FETCH_HEAD
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/configs/cepheus-a17-running.config" -o running.config
           git -C kernel log -1 --oneline
 
       - name: Call KernelSU newfstat hook (lets init see the injected rc)
@@ -90,7 +93,6 @@ jobs:
 
       - name: Configure & Build Image.gz
         env:
-          ENABLE_KSU: "true"
           KBUILD_BUILD_USER: android-build
           KBUILD_BUILD_HOST: localhost
         run: |
@@ -102,20 +104,14 @@ jobs:
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
 
           cd kernel
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 vendor/sm8150_defconfig
-          for frag in arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
-                      arch/arm64/configs/vendor/xiaomi/cepheus.config; do
-            ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out out/.config "$frag"
-          done
-
-          # Android 17 boot-critical switches
-          scripts/config --file out/.config --enable IKCONFIG
-          scripts/config --file out/.config --enable IKCONFIG_PROC
-          if [ "$ENABLE_KSU" = "true" ]; then
-            scripts/config --file out/.config --enable KSU
-          fi
+          # Same config as the kernel currently running on the phone (/proc/config.gz)
+          mkdir -p out && cp ../running.config out/.config
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-
+          echo "--- config drift vs running kernel"
+          diff <(grep CONFIG_ ../running.config | sort) <(grep CONFIG_ out/.config | sort) || true
+          for c in THINLTO LTO_CLANG CC_OPTIMIZE_FOR_PERFORMANCE JUMP_LABEL SHADOW_CALL_STACK QCA_CLD_WLAN KSU KSU_MANUAL_HOOK IKCONFIG_PROC; do
+            grep -q "^CONFIG_$c=y" out/.config || { echo "missing CONFIG_$c"; exit 1; }
+          done
           grep -E '^CONFIG_(KSU|KSU_MANUAL_HOOK|IKCONFIG|QCA_CLD_WLAN)=y' out/.config
           test "$(grep -cE '^CONFIG_(KSU|KSU_MANUAL_HOOK)=y' out/.config)" = 2
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image
