@@ -1,0 +1,157 @@
+name: Build reVeniR Kernel (Mi 9 cepheus - Custom Hz)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_hz:
+        description: 'Target display refresh rate (Hz)'
+        required: true
+        default: '72'
+        type: choice
+        options:
+          - '60'
+          - '66'
+          - '69'
+          - '72'
+          - '75'
+          - '77'
+      te_thresh:
+        description: 'SDE TE sync threshold lines (stock=4, wider=16 or 32 to reduce missed frames)'
+        required: true
+        default: '16'
+        type: choice
+        options:
+          - '4'
+          - '16'
+          - '32'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 llvm-19 \
+            flex bison bc libssl-dev libelf-dev zip unzip cpio python3 \
+            binutils-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            device-tree-compiler
+
+      - name: Apply Custom Hz & TE Window Patch
+        env:
+          TARGET_HZ: ${{ inputs.target_hz }}
+          TE_THRESH: ${{ inputs.te_thresh }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, glob
+
+          hz = int(os.environ["TARGET_HZ"])
+          te = int(os.environ["TE_THRESH"])
+
+          # 1. Patch SDE TE acceptance window in sde_encoder_phys_cmd.c
+          sde_path = "drivers/gpu/drm/msm/sde/sde_encoder_phys_cmd.c"
+          with open(sde_path, "r") as f:
+              src = f.read()
+          src_new = re.sub(
+              r"#define DEFAULT_TEARCHECK_SYNC_THRESH_START\s+\d+",
+              f"#define DEFAULT_TEARCHECK_SYNC_THRESH_START\t{te}",
+              src,
+          )
+          src_new = re.sub(
+              r"#define DEFAULT_TEARCHECK_SYNC_THRESH_CONTINUE\s+\d+",
+              f"#define DEFAULT_TEARCHECK_SYNC_THRESH_CONTINUE\t{te}",
+              src_new,
+          )
+          with open(sde_path, "w") as f:
+              f.write(src_new)
+          print(f"Patched {sde_path}: DEFAULT_TEARCHECK_SYNC_THRESH_* = {te}")
+
+          # 2. Patch ea8076 panel framerate & scaled clockrate in DTSI files
+          if hz != 60:
+              for path in glob.glob("arch/arm64/boot/dts/qcom/dsi-panel-*ea8076*.dtsi"):
+                  with open(path, "r") as f:
+                      dts = f.read()
+                  dts_new = re.sub(
+                      r"(qcom,mdss-dsi-panel-framerate\s*=\s*<)\d+(>;)",
+                      rf"\g<1>{hz}\g<2>",
+                      dts,
+                  )
+                  def scale_clk(m):
+                      orig = int(m.group(2))
+                      scaled = int(round(orig * hz / 60.0))
+                      return f"{m.group(1)}{scaled}{m.group(3)}"
+                  dts_new = re.sub(
+                      r"(qcom,mdss-dsi-panel-clockrate\s*=\s*<)(\d+)(>;)",
+                      scale_clk,
+                      dts_new,
+                  )
+                  if dts_new != dts:
+                      with open(path, "w") as f:
+                          f.write(dts_new)
+                      print(f"Patched {path}: framerate={hz}Hz")
+          PYEOF
+          git diff --stat
+
+      - name: Setup AnyKernel3 template for cepheus
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$HOME/anykernel"
+          cat <<'EOF' > "$HOME/anykernel/anykernel.sh"
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=reVeniR Custom-Hz Kernel for Xiaomi Mi 9 (cepheus)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=cepheus
+          device.name2=MI 9
+          supported.versions=14-17
+          supported.patchlevels=
+          '; }
+
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+
+      - name: Build Kernel (reVeniR build.sh)
+        env:
+          REVENIR_VER: "1.2.1-${{ inputs.target_hz }}hz-te${{ inputs.te_thresh }}"
+          ANYKERNEL_DIR: "${{ runner.temp }}/anykernel"
+          ZIP_DIR: "${{ runner.temp }}/out_zips"
+        run: |
+          mkdir -p "$ZIP_DIR"
+          cp -r "$HOME/anykernel" "$ANYKERNEL_DIR"
+          chmod +x build.sh
+          ./build.sh clean
+          # Also build dtbo.img if target exists
+          export PATH="/usr/lib/llvm-19/bin:$PATH"
+          make -j"$(nproc)" O="$PWD/out" ARCH=arm64 SUBARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            dtbo.img || true
+          ls -lh "$ZIP_DIR" "$PWD/out/arch/arm64/boot/"
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: reVeniR-cepheus-${{ inputs.target_hz }}hz-te${{ inputs.te_thresh }}
+          path: |
+            ${{ runner.temp }}/out_zips/*.zip
+            out/arch/arm64/boot/Image.gz-dtb
+            out/arch/arm64/boot/dtbo.img
+          if-no-files-found: warn
