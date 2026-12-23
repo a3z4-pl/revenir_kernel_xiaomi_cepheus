@@ -12,6 +12,11 @@ on:
           - '4'
           - '16'
           - '32'
+      internal_te:
+        description: 'Use SDE internal TE wrap (sync_cfg_height = mode->vtotal) to avoid external 60Hz TE stalls'
+        required: true
+        default: true
+        type: boolean
       enable_ksu:
         description: 'Enable in-tree KernelSU (CONFIG_KSU=y)'
         required: true
@@ -66,10 +71,12 @@ jobs:
       - name: Apply SDE TE Window Patch
         env:
           TE_THRESH: ${{ inputs.te_thresh }}
+          INTERNAL_TE: ${{ inputs.internal_te }}
         run: |
           python3 - <<'PYEOF'
           import os, re
           te = int(os.environ["TE_THRESH"])
+          internal_te = os.environ["INTERNAL_TE"].lower() == "true"
           p = "kernel/drivers/gpu/drm/msm/sde/sde_encoder_phys_cmd.c"
           with open(p, "r") as f:
               src = f.read()
@@ -83,9 +90,14 @@ jobs:
               f"#define DEFAULT_TEARCHECK_SYNC_THRESH_CONTINUE\t{te}",
               src2,
           )
+          if internal_te:
+              src2 = src2.replace(
+                  "tc_cfg.sync_cfg_height = 0xFFF0;",
+                  "tc_cfg.sync_cfg_height = mode->vtotal;",
+              )
           with open(p, "w") as f:
               f.write(src2)
-          print(f"Patched {p}: TE threshold = {te}")
+          print(f"Patched {p}: TE threshold={te}, internal_te={internal_te}")
           PYEOF
           git -C kernel diff
 
@@ -161,14 +173,14 @@ jobs:
           write_boot;
           EOF
           cd "$AK3"
-          ZIP="$GITHUB_WORKSPACE/artifacts/cepheus-a17-oxygenng-te${{ inputs.te_thresh }}.zip"
+          ZIP="$GITHUB_WORKSPACE/artifacts/cepheus-a17-oxygenng-te${{ inputs.te_thresh }}-int${{ inputs.internal_te }}.zip"
           zip -r -9 "$ZIP" . >/dev/null
           ls -lh "$ZIP"
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cepheus-a17-oxygenng-te${{ inputs.te_thresh }}
+          name: cepheus-a17-oxygenng-te${{ inputs.te_thresh }}-int${{ inputs.internal_te }}
           path: |
             artifacts/*.zip
             artifacts/Image.gz
